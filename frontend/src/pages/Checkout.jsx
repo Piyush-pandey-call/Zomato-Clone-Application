@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Home, Briefcase, MapPin, Plus, Tag, CreditCard, Wallet } from "lucide-react";
+import { Home, Briefcase, MapPin, Plus, Tag, CreditCard, Wallet, IndianRupee } from "lucide-react";
 import api, { rupee, formatErr } from "@/lib/api";
 import { useCart } from "@/contexts/CartContext";
+import { useAuth } from "@/contexts/AuthContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
@@ -11,8 +12,20 @@ import {
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 
+function loadRazorpayScript() {
+  return new Promise((resolve) => {
+    if (window.Razorpay) return resolve(true);
+    const s = document.createElement("script");
+    s.src = "https://checkout.razorpay.com/v1/checkout.js";
+    s.onload = () => resolve(true);
+    s.onerror = () => resolve(false);
+    document.body.appendChild(s);
+  });
+}
+
 export default function Checkout() {
   const { cart, itemCount } = useCart();
+  const { user } = useAuth();
   const navigate = useNavigate();
   const [addresses, setAddresses] = useState([]);
   const [selectedAddr, setSelectedAddr] = useState(null);
@@ -20,6 +33,7 @@ export default function Checkout() {
   const [coupon, setCoupon] = useState("");
   const [appliedCoupon, setAppliedCoupon] = useState(null);
   const [placing, setPlacing] = useState(false);
+  const [rzpEnabled, setRzpEnabled] = useState(false);
 
   useEffect(() => {
     if (itemCount === 0) navigate("/cart");
@@ -31,6 +45,7 @@ export default function Checkout() {
       const def = data.find((a) => a.is_default) || data[0];
       if (def) setSelectedAddr(def.id);
     });
+    api.get("/payments/razorpay/config").then(({ data }) => setRzpEnabled(!!data.enabled));
   }, []);
 
   const reloadAddresses = async () => {
@@ -65,6 +80,39 @@ export default function Checkout() {
           origin_url: window.location.origin,
         });
         window.location.href = data.url;
+      } else if (paymentMethod === "razorpay") {
+        if (!rzpEnabled) {
+          toast.error("Razorpay not configured yet. Choose Stripe or COD.");
+          setPlacing(false);
+          return;
+        }
+        const ok = await loadRazorpayScript();
+        if (!ok) { toast.error("Could not load Razorpay"); setPlacing(false); return; }
+        const { data } = await api.post(`/payments/razorpay/create-order?order_id=${order.id}`);
+        const options = {
+          key: data.key_id,
+          amount: data.amount,
+          currency: data.currency,
+          name: "Zomato Clone",
+          description: `Order #${order.id.slice(0,8)}`,
+          order_id: data.razorpay_order_id,
+          prefill: { name: user?.name, email: user?.email },
+          theme: { color: "#E23744" },
+          handler: async (res) => {
+            try {
+              await api.post(`/payments/razorpay/verify?razorpay_order_id=${res.razorpay_order_id}&razorpay_payment_id=${res.razorpay_payment_id}&razorpay_signature=${res.razorpay_signature}`);
+              toast.success("Payment successful!");
+              navigate(`/orders/${order.id}`);
+            } catch (e) {
+              toast.error(formatErr(e.response?.data?.detail));
+            }
+          },
+          modal: {
+            ondismiss: () => setPlacing(false),
+          },
+        };
+        const rzp = new window.Razorpay(options);
+        rzp.open();
       } else {
         toast.success("Order placed!");
         navigate(`/orders/${order.id}`);
@@ -72,7 +120,7 @@ export default function Checkout() {
     } catch (e) {
       toast.error(formatErr(e.response?.data?.detail));
     } finally {
-      setPlacing(false);
+      if (paymentMethod !== "razorpay") setPlacing(false);
     }
   };
 
@@ -176,12 +224,13 @@ function Row({ label, value, green }) {
   );
 }
 
-function PaymentOption({ active, onClick, icon, title, desc, testid }) {
+function PaymentOption({ active, onClick, icon, title, desc, testid, disabled }) {
   return (
     <button
       data-testid={testid}
       onClick={onClick}
-      className={`text-left p-4 rounded-xl border transition ${active ? "border-[#E23744] bg-[#E23744]/5" : "border-border hover:border-[#E23744]/50"}`}
+      disabled={disabled}
+      className={`text-left p-4 rounded-xl border transition disabled:opacity-50 disabled:cursor-not-allowed ${active ? "border-[#E23744] bg-[#E23744]/5" : "border-border hover:border-[#E23744]/50"}`}
     >
       <div className="flex items-center gap-2 font-semibold">{icon}{title}</div>
       <div className="text-sm text-muted-foreground mt-1">{desc}</div>

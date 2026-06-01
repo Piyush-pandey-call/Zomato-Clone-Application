@@ -15,15 +15,13 @@ const NEXT_STATUS = {
   pending: "accepted",
   accepted: "preparing",
   preparing: "ready",
-  ready: "out_for_delivery",
-  out_for_delivery: "delivered",
 };
 const STATUS_LABEL = {
   pending: "Accept", accepted: "Mark Preparing", preparing: "Mark Ready",
-  ready: "Out for delivery", out_for_delivery: "Mark Delivered",
 };
 
 export default function OwnerDashboard() {
+  const { user } = useAuth();
   const [restaurants, setRestaurants] = useState([]);
   const [orders, setOrders] = useState([]);
   const [activeR, setActiveR] = useState(null);
@@ -45,6 +43,13 @@ export default function OwnerDashboard() {
   };
 
   useEffect(() => { loadAll(); }, []);
+
+  // Live updates via WebSocket — refresh orders on any order event
+  useUserSocket(user?.id, (msg) => {
+    if (msg.type === "order.created" || msg.type === "order.status") {
+      api.get("/owner/orders").then(({ data }) => setOrders(data));
+    }
+  });
 
   useEffect(() => {
     if (activeR) api.get(`/restaurants/${activeR}`).then(({ data }) => setMenu(data.menu));
@@ -191,7 +196,7 @@ function AddItemDialog({ restaurantId, onCreated }) {
           <Input placeholder="Name" required value={form.name} onChange={(e) => setForm({...form, name: e.target.value})} data-testid="item-name" />
           <Input placeholder="Price" type="number" step="0.01" required value={form.price} onChange={(e) => setForm({...form, price: e.target.value})} data-testid="item-price" />
           <Input placeholder="Category" value={form.category} onChange={(e) => setForm({...form, category: e.target.value})} />
-          <Input placeholder="Image URL" value={form.image} onChange={(e) => setForm({...form, image: e.target.value})} />
+          <ImageUpload label="Image" value={form.image} onChange={(v) => setForm({...form, image: v})} testid="item-image-upload" />
           <Input placeholder="Description" value={form.description} onChange={(e) => setForm({...form, description: e.target.value})} />
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={form.is_veg} onChange={(e) => setForm({...form, is_veg: e.target.checked})} />
@@ -226,14 +231,14 @@ function AddRestaurantDialog({ onCreated }) {
       </DialogTrigger>
       <DialogContent>
         <DialogHeader><DialogTitle>Add restaurant</DialogTitle></DialogHeader>
-        <form onSubmit={submit} className="space-y-3">
+        <form onSubmit={submit} className="space-y-3 max-h-[70vh] overflow-y-auto pr-2">
           <Input placeholder="Name" required value={form.name} onChange={(e) => setForm({...form, name: e.target.value})} />
           <Input placeholder="Cuisines (comma separated)" value={form.cuisines} onChange={(e) => setForm({...form, cuisines: e.target.value})} />
           <Input placeholder="Address" required value={form.address} onChange={(e) => setForm({...form, address: e.target.value})} />
           <Input placeholder="City" required value={form.city} onChange={(e) => setForm({...form, city: e.target.value})} />
           <Input placeholder="Cost for two (₹)" type="number" required value={form.cost_for_two} onChange={(e) => setForm({...form, cost_for_two: e.target.value})} />
-          <Input placeholder="Logo URL" value={form.logo} onChange={(e) => setForm({...form, logo: e.target.value})} />
-          <Input placeholder="Banner URL" value={form.banner} onChange={(e) => setForm({...form, banner: e.target.value})} />
+          <ImageUpload label="Logo" value={form.logo} onChange={(v) => setForm({...form, logo: v})} testid="restaurant-logo-upload" />
+          <ImageUpload label="Banner" value={form.banner} onChange={(v) => setForm({...form, banner: v})} testid="restaurant-banner-upload" />
           <Input placeholder="Description" value={form.description} onChange={(e) => setForm({...form, description: e.target.value})} />
           <Button type="submit" className="w-full bg-[#E23744] hover:bg-[#C92A36]">Submit</Button>
         </form>

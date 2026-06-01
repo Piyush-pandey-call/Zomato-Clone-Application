@@ -1,11 +1,12 @@
 import { useEffect, useState, useRef } from "react";
 import { useParams } from "react-router-dom";
-import { CheckCircle2, Clock, ChefHat, Package, Bike, Star } from "lucide-react";
+import { CheckCircle2, Clock, ChefHat, Package, Bike, Star, Radio } from "lucide-react";
 import api, { rupee, formatErr } from "@/lib/api";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
 import VegIndicator from "@/components/VegIndicator";
 import { toast } from "sonner";
+import { useOrderSocket } from "@/hooks/useOrderSocket";
 
 const STEPS = [
   { key: "pending", label: "Order placed", icon: Clock },
@@ -69,7 +70,14 @@ export default function OrderTracking() {
 
       {/* Timeline */}
       <section className="bg-card border border-border rounded-2xl p-5">
-        <h3 className="font-heading text-lg font-semibold mb-6">Live status</h3>
+        <div className="flex items-center justify-between mb-6">
+          <h3 className="font-heading text-lg font-semibold">Live status</h3>
+          {live && (
+            <span data-testid="live-badge" className="flex items-center gap-1.5 text-xs text-green-600 font-semibold">
+              <Radio className="w-3.5 h-3.5 animate-pulse" /> LIVE
+            </span>
+          )}
+        </div>
         {isCancelled ? (
           <div className="text-center py-6 text-red-500 font-semibold">Order cancelled</div>
         ) : (

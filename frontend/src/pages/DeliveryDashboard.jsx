@@ -4,8 +4,11 @@ import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Bike, Package, CheckCircle2 } from "lucide-react";
 import { toast } from "sonner";
+import { useAuth } from "@/contexts/AuthContext";
+import { useUserSocket } from "@/hooks/useOrderSocket";
 
 export default function DeliveryDashboard() {
+  const { user } = useAuth();
   const [available, setAvailable] = useState([]);
   const [mine, setMine] = useState([]);
 
@@ -19,9 +22,12 @@ export default function DeliveryDashboard() {
   };
   useEffect(() => {
     load();
-    const id = setInterval(load, 6000);
+    const id = setInterval(load, 15000); // fallback polling
     return () => clearInterval(id);
   }, []);
+
+  // Live updates
+  useUserSocket(user?.id, () => load());
 
   const accept = async (oid) => {
     try {
