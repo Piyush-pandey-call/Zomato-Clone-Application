@@ -1,0 +1,115 @@
+{
+  "theme": "light_with_dark_mode",
+  "archetype": "Swiss & High-Contrast (Utility/App)",
+  "colors": {
+    "primary": "#E23744",
+    "primary_hover": "#C92A36",
+    "background_light": "#FFFFFF",
+    "surface_light": "#F8F8F8",
+    "border_light": "#E5E7EB",
+    "text_main_light": "#1C1C1C",
+    "text_muted_light": "#6B7280",
+    "background_dark": "#0A0A0A",
+    "surface_dark": "#141414",
+    "border_dark": "#262626",
+    "text_main_dark": "#FFFFFF",
+    "text_muted_dark": "#A1A1AA"
+  },
+  "typography": {
+    "font_heading": "Outfit",
+    "font_body": "Manrope",
+    "scale": {
+      "h1": "text-4xl sm:text-5xl lg:text-6xl tracking-tight font-bold",
+      "h2": "text-2xl sm:text-3xl lg:text-4xl tracking-tight font-semibold",
+      "h3": "text-xl sm:text-2xl font-semibold",
+      "h4": "text-lg sm:text-xl font-medium",
+      "body": "text-base leading-relaxed",
+      "small": "text-sm text-muted-foreground",
+      "label": "text-xs uppercase tracking-[0.1em] font-bold"
+    }
+  },
+  "spacing_and_layout": {
+    "container_padding": "px-4 sm:px-6 lg:px-8",
+    "section_spacing": "py-12 sm:py-16 lg:py-24",
+    "card_padding": "p-4 sm:p-6",
+    "grid_bento": "grid grid-cols-1 md:grid-cols-12 gap-6",
+    "grid_dashboard": "grid grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-6"
+  },
+  "surfaces_and_effects": {
+    "header": "backdrop-blur-xl bg-white/80 dark:bg-black/80 border-b border-gray-200/50 dark:border-white/10 sticky top-0 z-50",
+    "card": "bg-white dark:bg-[#141414] border border-gray-100 dark:border-white/5 rounded-2xl shadow-sm hover:shadow-md hover:-translate-y-1 transition-all duration-300",
+    "button_primary": "bg-[#E23744] text-white hover:bg-[#C92A36] rounded-xl px-6 py-3 font-medium transition-colors",
+    "button_secondary": "bg-gray-100 dark:bg-gray-800 text-gray-900 dark:text-white hover:bg-gray-200 dark:hover:bg-gray-700 rounded-xl px-6 py-3 font-medium transition-colors",
+    "glass": "backdrop-blur-xl bg-white/70 dark:bg-black/60 border border-white/20 dark:border-white/10 shadow-[0_8px_32px_rgba(0,0,0,0.12)]"
+  },
+  "components": {
+    "navigation": "Logo + Location selector + Search + 3 key links + Cart icon + Profile avatar. Visible on desktop.",
+    "hero": "Background image with bg-black/50 overlay. Center or left-aligned big heading 'Discover the best food & drinks in [Location]'. Large search bar with location dropdown and food search input. Never use transparent header.",
+    "restaurant_card": "Image top (max-h-48 object-cover rounded-t-2xl). Body contains Title, Rating (star icon), Cuisine tags (muted), Price estimate, Delivery time/distance. Bottom border subtle.",
+    "food_item_card": "Flex row on mobile, col on desktop. Image on one side, details on other. Add Veg/Non-veg icon (Green circle in square / Red circle in square). 'Add to Cart' button.",
+    "filters": "Horizontal scrollable row of pill-shaped chips (Rating 4.0+, Pure Veg, Fast Delivery, Cuisines). Use bg-gray-100 dark:bg-gray-800.",
+    "cart_drawer": "Shadcn drawer/sheet sliding from right. List of items, quantity toggles (+/-), bill details (item total, delivery fee, taxes), Checkout button.",
+    "dashboards": "Control Room Grid. Dense, analytical. Utilize Recharts for order trends. Use Shadcn components heavily customized to match the brand."
+  },
+  "accessibility_and_testing": {
+    "contrast": "Ensure white text on #E23744 passes APCA. Check gray text against dark mode surfaces.",
+    "data_testids": "MANDATORY on all interactive elements (e.g., data-testid='hero-search-input', data-testid='add-to-cart-button', data-testid='restaurant-card-[id]').",
+    "motion": "Respect prefers-reduced-motion. Use smooth opacity/transform transitions (0.2s ease)."
+  },
+  "iconography": "lucide-react for standard icons, @phosphor-icons/react for high-end duotone/fill icons (like the star ratings).",
+  "media": {
+    "hero_backgrounds": [
+      {
+        "url": "https://images.pexels.com/photos/4109136/pexels-photo-4109136.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "description": "Fast food spread top view, good for dark/moody hero background with heavy black/50 overlay.",
+        "category": "hero_bg"
+      },
+      {
+        "url": "https://images.pexels.com/photos/5927/food-salad-red-lunch.jpg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "description": "Vibrant buffet table, good for light theme hero.",
+        "category": "hero_bg"
+      }
+    ],
+    "restaurant_images": [
+      {
+        "url": "https://images.unsplash.com/photo-1775673072499-80528530f468",
+        "description": "Modern outdoor dining setup at night",
+        "category": "restaurant_exterior"
+      },
+      {
+        "url": "https://images.unsplash.com/photo-1769490315066-c67abb2ee5ab",
+        "description": "Outdoor cafe seating with colorful chairs",
+        "category": "restaurant_exterior"
+      }
+    ],
+    "food_items": [
+      {
+        "url": "https://images.unsplash.com/photo-1674938556574-78abfb2d9fb2",
+        "description": "Cheeseburger",
+        "category": "food_item"
+      },
+      {
+        "url": "https://images.unsplash.com/photo-1528738064262-9f834cbdfda1",
+        "description": "Pasta",
+        "category": "food_item"
+      },
+      {
+        "url": "https://images.unsplash.com/photo-1586511926434-91876a99354f",
+        "description": "Pizza",
+        "category": "food_item"
+      }
+    ]
+  },
+  "instructions_to_main_agent": [
+    "Use pure HTML/Tailwind for the landing page to allow creative overlapping. Use Shadcn UI for dashboards, auth, and checkout logic.",
+    "Implement the 'Control Room' grid for the restaurant owner and admin dashboards.",
+    "The Hero section must have a location dropdown integrated with the main food search input, exactly like Zomato.",
+    "Ensure dark mode is toggleable. In dark mode, change surfaces to #141414, not pure black, to create depth.",
+    "Apply 'data-testid' to EVERY button, link, form, and input.",
+    "Use .js files (JSX syntax) as per the environment. Do not create .tsx files.",
+    "For veg/non-veg indicators, create a small reusable component: square border with a dot inside (green for veg, red for non-veg).",
+    "Avoid default Vercel-look. Integrate 'Outfit' font for headings and 'Manrope' for body.",
+    "Run yarn add lucide-react @phosphor-icons/react clsx tailwind-merge to make sure libraries are ready.",
+    "Do not use generic gray overlays on hero, stick to bg-black/50 for optimal text readability over food images."
+  ]
+}
