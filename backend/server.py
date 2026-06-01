@@ -1,89 +1,811 @@
-from fastapi import FastAPI, APIRouter
+"""Zomato Clone - FastAPI backend."""
 from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-import os
-import logging
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
-import uuid
-from datetime import datetime, timezone
-
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB connection
+import os
+import logging
+from typing import List, Optional
+from datetime import datetime, timezone
+
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, Query
+from fastapi.responses import JSONResponse
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+
+from models import (
+    RegisterRequest, LoginRequest, RestaurantCreate, RestaurantUpdate,
+    FoodItemCreate, FoodItemUpdate, CartItemReq, AddressCreate, OrderCreate,
+    OrderStatusUpdate, ReviewCreate, CouponCreate, CheckoutSessionReq,
+    DeliveryLocationUpdate, SupportMessage, ORDER_STATUSES, new_id, now_iso,
+)
+from auth_utils import (
+    hash_password, verify_password, create_access_token, create_refresh_token,
+    decode_token, set_auth_cookies, clear_auth_cookies, get_current_user,
+    require_roles, get_optional_user, set_db,
+)
+from seed import run_all_seeds
+
+# Stripe
+from emergentintegrations.payments.stripe.checkout import (
+    StripeCheckout, CheckoutSessionRequest,
+)
+
+# MongoDB
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
+set_db(db)
 
-# Create the main app without a prefix
-app = FastAPI()
-
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+app = FastAPI(title="Zomato Clone API")
+api = APIRouter(prefix="/api")
 
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+# ========== AUTH ==========
+@api.post("/auth/register")
+async def register(payload: RegisterRequest, response: Response):
+    email = payload.email.lower()
+    if payload.role not in ("customer", "restaurant_owner", "delivery_agent"):
+        raise HTTPException(400, "Invalid role")
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(400, "Email already registered")
+    user = {
+        "id": new_id(),
+        "email": email,
+        "password_hash": hash_password(payload.password),
+        "name": payload.name,
+        "phone": payload.phone,
+        "role": payload.role,
+        "avatar": None,
+        "created_at": now_iso(),
+    }
+    await db.users.insert_one(user)
+    access = create_access_token(user["id"], email, user["role"])
+    refresh = create_refresh_token(user["id"])
+    set_auth_cookies(response, access, refresh)
+    user.pop("password_hash", None)
+    user.pop("_id", None)
+    return {"user": user, "access_token": access}
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
+@api.post("/auth/login")
+async def login(payload: LoginRequest, response: Response):
+    email = payload.email.lower()
+    user = await db.users.find_one({"email": email})
+    if not user or not verify_password(payload.password, user["password_hash"]):
+        raise HTTPException(401, "Invalid email or password")
+    access = create_access_token(user["id"], email, user["role"])
+    refresh = create_refresh_token(user["id"])
+    set_auth_cookies(response, access, refresh)
+    user.pop("password_hash", None)
+    user.pop("_id", None)
+    return {"user": user, "access_token": access}
+
+
+@api.post("/auth/logout")
+async def logout(response: Response):
+    clear_auth_cookies(response)
+    return {"ok": True}
+
+
+@api.get("/auth/me")
+async def me(user: dict = Depends(get_current_user)):
+    return user
+
+
+@api.post("/auth/refresh")
+async def refresh_token(request: Request, response: Response):
+    token = request.cookies.get("refresh_token")
+    if not token:
+        raise HTTPException(401, "No refresh token")
+    try:
+        payload = decode_token(token)
+        if payload.get("type") != "refresh":
+            raise HTTPException(401, "Invalid token type")
+        user = await db.users.find_one({"id": payload["sub"]})
+        if not user:
+            raise HTTPException(401, "User not found")
+        access = create_access_token(user["id"], user["email"], user["role"])
+        set_auth_cookies(response, access, token)
+        return {"access_token": access}
+    except Exception:
+        raise HTTPException(401, "Invalid refresh token")
+
+
+# ========== RESTAURANTS ==========
+@api.get("/restaurants")
+async def list_restaurants(
+    q: Optional[str] = None,
+    cuisine: Optional[str] = None,
+    city: Optional[str] = None,
+    veg_only: Optional[bool] = None,
+    min_rating: Optional[float] = None,
+    sort: str = "rating",  # rating | delivery_time | cost
+    limit: int = 50,
+    skip: int = 0,
+):
+    query = {"is_approved": True}
+    if q:
+        query["$or"] = [
+            {"name": {"$regex": q, "$options": "i"}},
+            {"cuisines": {"$regex": q, "$options": "i"}},
+            {"city": {"$regex": q, "$options": "i"}},
+        ]
+    if cuisine:
+        query["cuisines"] = {"$regex": cuisine, "$options": "i"}
+    if city:
+        query["city"] = {"$regex": city, "$options": "i"}
+    if veg_only is not None:
+        query["veg_only"] = veg_only
+    if min_rating is not None:
+        query["rating"] = {"$gte": min_rating}
+
+    sort_field = {"rating": ("rating", -1), "delivery_time": ("delivery_time_min", 1),
+                  "cost": ("cost_for_two", 1)}.get(sort, ("rating", -1))
+    cursor = db.restaurants.find(query, {"_id": 0}).sort([sort_field]).skip(skip).limit(limit)
+    items = await cursor.to_list(limit)
+    total = await db.restaurants.count_documents(query)
+    return {"items": items, "total": total}
+
+
+@api.get("/restaurants/{rid}")
+async def get_restaurant(rid: str):
+    r = await db.restaurants.find_one({"id": rid}, {"_id": 0})
+    if not r:
+        raise HTTPException(404, "Restaurant not found")
+    items = await db.food_items.find({"restaurant_id": rid}, {"_id": 0}).to_list(500)
+    return {"restaurant": r, "menu": items}
+
+
+@api.post("/restaurants")
+async def create_restaurant(payload: RestaurantCreate,
+                            user: dict = Depends(require_roles("restaurant_owner", "admin"))):
+    doc = payload.model_dump()
+    doc.update({
+        "id": new_id(),
+        "owner_id": user["id"],
+        "rating": 0.0,
+        "rating_count": 0,
+        "is_open": True,
+        "is_approved": user["role"] == "admin",  # owner needs approval
+        "created_at": now_iso(),
+    })
+    await db.restaurants.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+@api.patch("/restaurants/{rid}")
+async def update_restaurant(rid: str, payload: RestaurantUpdate,
+                            user: dict = Depends(require_roles("restaurant_owner", "admin"))):
+    r = await db.restaurants.find_one({"id": rid})
+    if not r:
+        raise HTTPException(404, "Not found")
+    if user["role"] != "admin" and r.get("owner_id") != user["id"]:
+        raise HTTPException(403, "Not your restaurant")
+    update = {k: v for k, v in payload.model_dump(exclude_unset=True).items()}
+    if update:
+        await db.restaurants.update_one({"id": rid}, {"$set": update})
+    updated = await db.restaurants.find_one({"id": rid}, {"_id": 0})
+    return updated
+
+
+@api.get("/owner/restaurants")
+async def my_restaurants(user: dict = Depends(require_roles("restaurant_owner", "admin"))):
+    q = {} if user["role"] == "admin" else {"owner_id": user["id"]}
+    items = await db.restaurants.find(q, {"_id": 0}).to_list(200)
+    return items
+
+
+# ========== FOOD ITEMS ==========
+@api.post("/food-items")
+async def create_food_item(payload: FoodItemCreate,
+                           user: dict = Depends(require_roles("restaurant_owner", "admin"))):
+    r = await db.restaurants.find_one({"id": payload.restaurant_id})
+    if not r:
+        raise HTTPException(404, "Restaurant not found")
+    if user["role"] != "admin" and r.get("owner_id") != user["id"]:
+        raise HTTPException(403, "Not your restaurant")
+    doc = payload.model_dump()
+    doc.update({"id": new_id(), "created_at": now_iso()})
+    await db.food_items.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+@api.patch("/food-items/{fid}")
+async def update_food_item(fid: str, payload: FoodItemUpdate,
+                           user: dict = Depends(require_roles("restaurant_owner", "admin"))):
+    item = await db.food_items.find_one({"id": fid})
+    if not item:
+        raise HTTPException(404, "Not found")
+    r = await db.restaurants.find_one({"id": item["restaurant_id"]})
+    if user["role"] != "admin" and r.get("owner_id") != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    update = {k: v for k, v in payload.model_dump(exclude_unset=True).items()}
+    if update:
+        await db.food_items.update_one({"id": fid}, {"$set": update})
+    return await db.food_items.find_one({"id": fid}, {"_id": 0})
+
+
+@api.delete("/food-items/{fid}")
+async def delete_food_item(fid: str,
+                           user: dict = Depends(require_roles("restaurant_owner", "admin"))):
+    item = await db.food_items.find_one({"id": fid})
+    if not item:
+        raise HTTPException(404, "Not found")
+    r = await db.restaurants.find_one({"id": item["restaurant_id"]})
+    if user["role"] != "admin" and r.get("owner_id") != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    await db.food_items.delete_one({"id": fid})
+    return {"ok": True}
+
+
+@api.get("/food-items/search")
+async def search_food(q: str = "", limit: int = 30):
+    cursor = db.food_items.find(
+        {"name": {"$regex": q, "$options": "i"}}, {"_id": 0}
+    ).limit(limit)
+    return await cursor.to_list(limit)
+
+
+# ========== CART ==========
+async def _get_cart(user_id: str) -> dict:
+    cart = await db.carts.find_one({"user_id": user_id}, {"_id": 0})
+    if not cart:
+        cart = {"user_id": user_id, "items": [], "restaurant_id": None, "updated_at": now_iso()}
+        await db.carts.insert_one(cart.copy())
+    return cart
+
+
+@api.get("/cart")
+async def get_cart(user: dict = Depends(get_current_user)):
+    cart = await _get_cart(user["id"])
+    enriched = []
+    for it in cart.get("items", []):
+        food = await db.food_items.find_one({"id": it["food_item_id"]}, {"_id": 0})
+        if food:
+            enriched.append({**it, "food": food})
+    restaurant = None
+    if cart.get("restaurant_id"):
+        restaurant = await db.restaurants.find_one({"id": cart["restaurant_id"]}, {"_id": 0})
+    subtotal = 0.0
+    for it in cart.get("items", []):
+        food = await db.food_items.find_one({"id": it["food_item_id"]})
+        if food:
+            subtotal += it["quantity"] * food["price"]
+    return {"items": enriched, "restaurant": restaurant, "subtotal": round(subtotal, 2)}
+
+
+@api.post("/cart/add")
+async def add_to_cart(payload: CartItemReq, user: dict = Depends(get_current_user)):
+    food = await db.food_items.find_one({"id": payload.food_item_id})
+    if not food:
+        raise HTTPException(404, "Food item not found")
+    cart = await _get_cart(user["id"])
+    items = cart.get("items", [])
+    if cart.get("restaurant_id") and cart["restaurant_id"] != food["restaurant_id"]:
+        # Replace cart
+        items = []
+    found = next((it for it in items if it["food_item_id"] == payload.food_item_id), None)
+    if found:
+        found["quantity"] += payload.quantity
+    else:
+        items.append({"food_item_id": payload.food_item_id, "quantity": payload.quantity})
+    await db.carts.update_one(
+        {"user_id": user["id"]},
+        {"$set": {"items": items, "restaurant_id": food["restaurant_id"], "updated_at": now_iso()}},
+        upsert=True,
+    )
+    return {"ok": True}
+
+
+@api.post("/cart/update")
+async def update_cart(payload: CartItemReq, user: dict = Depends(get_current_user)):
+    cart = await _get_cart(user["id"])
+    items = cart.get("items", [])
+    items = [it for it in items if it["food_item_id"] != payload.food_item_id]
+    if payload.quantity > 0:
+        items.append({"food_item_id": payload.food_item_id, "quantity": payload.quantity})
+    restaurant_id = cart.get("restaurant_id") if items else None
+    await db.carts.update_one(
+        {"user_id": user["id"]},
+        {"$set": {"items": items, "restaurant_id": restaurant_id, "updated_at": now_iso()}},
+    )
+    return {"ok": True}
+
+
+@api.delete("/cart")
+async def clear_cart(user: dict = Depends(get_current_user)):
+    await db.carts.update_one(
+        {"user_id": user["id"]},
+        {"$set": {"items": [], "restaurant_id": None, "updated_at": now_iso()}},
+    )
+    return {"ok": True}
+
+
+# ========== ADDRESSES ==========
+@api.get("/addresses")
+async def list_addresses(user: dict = Depends(get_current_user)):
+    items = await db.addresses.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    return items
+
+
+@api.post("/addresses")
+async def create_address(payload: AddressCreate, user: dict = Depends(get_current_user)):
+    if payload.is_default:
+        await db.addresses.update_many({"user_id": user["id"]}, {"$set": {"is_default": False}})
+    doc = payload.model_dump()
+    doc.update({"id": new_id(), "user_id": user["id"], "created_at": now_iso()})
+    await db.addresses.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+@api.delete("/addresses/{aid}")
+async def delete_address(aid: str, user: dict = Depends(get_current_user)):
+    await db.addresses.delete_one({"id": aid, "user_id": user["id"]})
+    return {"ok": True}
+
+
+# ========== WISHLIST ==========
+@api.get("/wishlist")
+async def get_wishlist(user: dict = Depends(get_current_user)):
+    ids = await db.wishlists.find({"user_id": user["id"]}, {"_id": 0}).to_list(200)
+    restaurant_ids = [w["restaurant_id"] for w in ids]
+    restaurants = await db.restaurants.find({"id": {"$in": restaurant_ids}}, {"_id": 0}).to_list(200)
+    return restaurants
+
+
+@api.post("/wishlist/{rid}")
+async def toggle_wishlist(rid: str, user: dict = Depends(get_current_user)):
+    existing = await db.wishlists.find_one({"user_id": user["id"], "restaurant_id": rid})
+    if existing:
+        await db.wishlists.delete_one({"_id": existing["_id"]})
+        return {"in_wishlist": False}
+    await db.wishlists.insert_one({"id": new_id(), "user_id": user["id"],
+                                   "restaurant_id": rid, "created_at": now_iso()})
+    return {"in_wishlist": True}
+
+
+# ========== COUPONS ==========
+@api.get("/coupons")
+async def list_coupons():
+    return await db.coupons.find({"active": True}, {"_id": 0}).to_list(50)
+
+
+@api.post("/coupons/apply")
+async def apply_coupon(code: str, subtotal: float, user: dict = Depends(get_current_user)):
+    c = await db.coupons.find_one({"code": code.upper(), "active": True}, {"_id": 0})
+    if not c:
+        raise HTTPException(404, "Invalid coupon")
+    if subtotal < c["min_order"]:
+        raise HTTPException(400, f"Minimum order ₹{c['min_order']} required")
+    if c["discount_type"] == "percent":
+        discount = min(subtotal * c["discount_value"] / 100, c["max_discount"])
+    else:
+        discount = c["discount_value"]
+    return {"discount": round(discount, 2), "coupon": c}
+
+
+# ========== ORDERS ==========
+def _calc_order(cart_items: list, food_map: dict, coupon=None, delivery_fee=40.0):
+    subtotal = sum(it["quantity"] * food_map[it["food_item_id"]]["price"] for it in cart_items)
+    taxes = round(subtotal * 0.05, 2)
+    discount = 0
+    if coupon:
+        if coupon["discount_type"] == "percent":
+            discount = min(subtotal * coupon["discount_value"] / 100, coupon["max_discount"])
+        else:
+            discount = coupon["discount_value"]
+    total = round(subtotal + taxes + delivery_fee - discount, 2)
+    return {"subtotal": round(subtotal, 2), "taxes": taxes,
+            "delivery_fee": delivery_fee, "discount": round(discount, 2), "total": total}
+
+
+@api.post("/orders")
+async def create_order(payload: OrderCreate, user: dict = Depends(get_current_user)):
+    cart = await _get_cart(user["id"])
+    if not cart.get("items"):
+        raise HTTPException(400, "Cart is empty")
+    address = await db.addresses.find_one({"id": payload.address_id, "user_id": user["id"]}, {"_id": 0})
+    if not address:
+        raise HTTPException(400, "Invalid address")
+    foods = await db.food_items.find(
+        {"id": {"$in": [it["food_item_id"] for it in cart["items"]]}}, {"_id": 0}
+    ).to_list(100)
+    food_map = {f["id"]: f for f in foods}
+    coupon = None
+    if payload.coupon_code:
+        coupon = await db.coupons.find_one({"code": payload.coupon_code.upper(), "active": True}, {"_id": 0})
+    totals = _calc_order(cart["items"], food_map, coupon)
+    if totals["subtotal"] < (coupon["min_order"] if coupon else 0):
+        coupon = None
+        totals = _calc_order(cart["items"], food_map, None)
+
+    order_items = []
+    for it in cart["items"]:
+        f = food_map[it["food_item_id"]]
+        order_items.append({
+            "food_item_id": f["id"], "name": f["name"], "price": f["price"],
+            "quantity": it["quantity"], "image": f.get("image"), "is_veg": f["is_veg"],
+        })
+    order = {
+        "id": new_id(),
+        "user_id": user["id"],
+        "restaurant_id": cart["restaurant_id"],
+        "items": order_items,
+        "address": address,
+        "status": "pending",
+        "payment_method": payload.payment_method,
+        "payment_status": "pending" if payload.payment_method == "stripe" else "cod_pending",
+        "coupon_code": coupon["code"] if coupon else None,
+        "subtotal": totals["subtotal"],
+        "taxes": totals["taxes"],
+        "delivery_fee": totals["delivery_fee"],
+        "discount": totals["discount"],
+        "total": totals["total"],
+        "notes": payload.notes,
+        "delivery_agent_id": None,
+        "status_history": [{"status": "pending", "at": now_iso()}],
+        "created_at": now_iso(),
+    }
+    await db.orders.insert_one(order)
+    # clear cart
+    await db.carts.update_one(
+        {"user_id": user["id"]},
+        {"$set": {"items": [], "restaurant_id": None, "updated_at": now_iso()}},
+    )
+    order.pop("_id", None)
+    return order
+
+
+@api.get("/orders")
+async def my_orders(user: dict = Depends(get_current_user)):
+    items = await db.orders.find({"user_id": user["id"]}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    return items
+
+
+@api.get("/orders/{oid}")
+async def get_order(oid: str, user: dict = Depends(get_current_user)):
+    order = await db.orders.find_one({"id": oid}, {"_id": 0})
+    if not order:
+        raise HTTPException(404, "Not found")
+    # Authorization
+    if user["role"] == "admin":
+        pass
+    elif user["role"] == "customer" and order["user_id"] != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    elif user["role"] == "restaurant_owner":
+        r = await db.restaurants.find_one({"id": order["restaurant_id"]})
+        if not r or r.get("owner_id") != user["id"]:
+            raise HTTPException(403, "Forbidden")
+    elif user["role"] == "delivery_agent":
+        if order.get("delivery_agent_id") != user["id"]:
+            raise HTTPException(403, "Forbidden")
+    # enrich restaurant
+    r = await db.restaurants.find_one({"id": order["restaurant_id"]}, {"_id": 0})
+    order["restaurant"] = r
+    return order
+
+
+@api.get("/owner/orders")
+async def owner_orders(user: dict = Depends(require_roles("restaurant_owner", "admin"))):
+    if user["role"] == "admin":
+        orders = await db.orders.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    else:
+        my_rest = await db.restaurants.find({"owner_id": user["id"]}).to_list(100)
+        rids = [r["id"] for r in my_rest]
+        orders = await db.orders.find({"restaurant_id": {"$in": rids}}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    return orders
+
+
+@api.patch("/orders/{oid}/status")
+async def update_order_status(oid: str, payload: OrderStatusUpdate,
+                              user: dict = Depends(require_roles("restaurant_owner", "delivery_agent", "admin"))):
+    if payload.status not in ORDER_STATUSES:
+        raise HTTPException(400, "Invalid status")
+    order = await db.orders.find_one({"id": oid})
+    if not order:
+        raise HTTPException(404, "Not found")
+    # authorization
+    if user["role"] == "restaurant_owner":
+        r = await db.restaurants.find_one({"id": order["restaurant_id"]})
+        if not r or r.get("owner_id") != user["id"]:
+            raise HTTPException(403, "Forbidden")
+    if user["role"] == "delivery_agent" and order.get("delivery_agent_id") not in (user["id"], None):
+        raise HTTPException(403, "Forbidden")
+
+    history = order.get("status_history", [])
+    history.append({"status": payload.status, "at": now_iso()})
+    await db.orders.update_one(
+        {"id": oid},
+        {"$set": {"status": payload.status, "status_history": history}},
+    )
+    return {"ok": True, "status": payload.status}
+
+
+@api.post("/orders/{oid}/assign")
+async def assign_delivery(oid: str, user: dict = Depends(require_roles("delivery_agent", "admin"))):
+    order = await db.orders.find_one({"id": oid})
+    if not order:
+        raise HTTPException(404, "Not found")
+    if order.get("delivery_agent_id"):
+        raise HTTPException(400, "Already assigned")
+    await db.orders.update_one({"id": oid}, {"$set": {"delivery_agent_id": user["id"]}})
+    return {"ok": True}
+
+
+@api.get("/delivery/available")
+async def delivery_available(user: dict = Depends(require_roles("delivery_agent", "admin"))):
+    """Orders ready for pickup, unassigned."""
+    orders = await db.orders.find(
+        {"status": {"$in": ["ready", "preparing"]}, "delivery_agent_id": None},
+        {"_id": 0},
+    ).sort("created_at", -1).to_list(200)
+    return orders
+
+
+@api.get("/delivery/my-orders")
+async def delivery_my_orders(user: dict = Depends(require_roles("delivery_agent", "admin"))):
+    orders = await db.orders.find(
+        {"delivery_agent_id": user["id"]}, {"_id": 0}
+    ).sort("created_at", -1).to_list(200)
+    return orders
+
+
+# ========== REVIEWS ==========
+@api.get("/restaurants/{rid}/reviews")
+async def list_reviews(rid: str):
+    return await db.reviews.find({"restaurant_id": rid}, {"_id": 0}).sort("created_at", -1).to_list(100)
+
+
+@api.post("/reviews")
+async def create_review(payload: ReviewCreate, user: dict = Depends(get_current_user)):
+    doc = payload.model_dump()
+    doc.update({
+        "id": new_id(),
+        "user_id": user["id"],
+        "user_name": user["name"],
+        "created_at": now_iso(),
+    })
+    await db.reviews.insert_one(doc)
+    # Update rating
+    reviews = await db.reviews.find({"restaurant_id": payload.restaurant_id}).to_list(2000)
+    if reviews:
+        avg = sum(r["rating"] for r in reviews) / len(reviews)
+        await db.restaurants.update_one(
+            {"id": payload.restaurant_id},
+            {"$set": {"rating": round(avg, 1), "rating_count": len(reviews)}},
+        )
+    doc.pop("_id", None)
+    return doc
+
+
+# ========== ADMIN ==========
+@api.get("/admin/stats")
+async def admin_stats(user: dict = Depends(require_roles("admin"))):
+    users_count = await db.users.count_documents({})
+    restaurants_count = await db.restaurants.count_documents({})
+    orders_count = await db.orders.count_documents({})
+    pending_restaurants = await db.restaurants.count_documents({"is_approved": False})
+    revenue_pipeline = [{"$match": {"payment_status": {"$in": ["paid", "cod_pending"]}}},
+                        {"$group": {"_id": None, "total": {"$sum": "$total"}}}]
+    rev = await db.orders.aggregate(revenue_pipeline).to_list(1)
+    revenue = rev[0]["total"] if rev else 0
+    # orders by status
+    status_counts = {}
+    for s in ORDER_STATUSES:
+        status_counts[s] = await db.orders.count_documents({"status": s})
+    return {
+        "users": users_count,
+        "restaurants": restaurants_count,
+        "orders": orders_count,
+        "pending_approvals": pending_restaurants,
+        "revenue": round(revenue, 2),
+        "orders_by_status": status_counts,
+    }
+
+
+@api.get("/admin/users")
+async def admin_users(user: dict = Depends(require_roles("admin"))):
+    items = await db.users.find({}, {"_id": 0, "password_hash": 0}).to_list(500)
+    return items
+
+
+@api.patch("/admin/users/{uid}/ban")
+async def admin_ban_user(uid: str, banned: bool = True,
+                          user: dict = Depends(require_roles("admin"))):
+    await db.users.update_one({"id": uid}, {"$set": {"banned": banned}})
+    return {"ok": True}
+
+
+@api.get("/admin/restaurants")
+async def admin_restaurants(user: dict = Depends(require_roles("admin"))):
+    return await db.restaurants.find({}, {"_id": 0}).to_list(500)
+
+
+@api.patch("/admin/restaurants/{rid}/approve")
+async def admin_approve_restaurant(rid: str, approve: bool = True,
+                                    user: dict = Depends(require_roles("admin"))):
+    await db.restaurants.update_one({"id": rid}, {"$set": {"is_approved": approve}})
+    return {"ok": True}
+
+
+@api.get("/admin/orders")
+async def admin_orders(user: dict = Depends(require_roles("admin"))):
+    return await db.orders.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+
+
+# ========== PAYMENTS (Stripe) ==========
+@api.post("/payments/checkout")
+async def create_checkout(payload: CheckoutSessionReq, request: Request,
+                          user: dict = Depends(get_current_user)):
+    order = await db.orders.find_one({"id": payload.order_id, "user_id": user["id"]})
+    if not order:
+        raise HTTPException(404, "Order not found")
+    if order.get("payment_status") == "paid":
+        raise HTTPException(400, "Already paid")
+
+    api_key = os.environ["STRIPE_API_KEY"]
+    host_url = str(request.base_url)
+    webhook_url = f"{host_url}api/webhook/stripe"
+    stripe = StripeCheckout(api_key=api_key, webhook_url=webhook_url)
+
+    origin = payload.origin_url.rstrip("/")
+    success_url = f"{origin}/payment/return?session_id={{CHECKOUT_SESSION_ID}}&order_id={order['id']}"
+    cancel_url = f"{origin}/checkout?order_id={order['id']}"
+
+    amount = float(order["total"])
+    req = CheckoutSessionRequest(
+        amount=amount,
+        currency="inr",
+        success_url=success_url,
+        cancel_url=cancel_url,
+        metadata={"order_id": order["id"], "user_id": user["id"]},
+    )
+    session = await stripe.create_checkout_session(req)
+
+    await db.payment_transactions.insert_one({
+        "id": new_id(),
+        "session_id": session.session_id,
+        "order_id": order["id"],
+        "user_id": user["id"],
+        "amount": amount,
+        "currency": "inr",
+        "metadata": {"order_id": order["id"], "user_id": user["id"]},
+        "payment_status": "initiated",
+        "status": "open",
+        "created_at": now_iso(),
+    })
+    return {"url": session.url, "session_id": session.session_id}
+
+
+@api.get("/payments/status/{session_id}")
+async def payment_status(session_id: str, user: dict = Depends(get_current_user)):
+    txn = await db.payment_transactions.find_one({"session_id": session_id}, {"_id": 0})
+    if not txn:
+        raise HTTPException(404, "Transaction not found")
+
+    api_key = os.environ["STRIPE_API_KEY"]
+    stripe = StripeCheckout(api_key=api_key, webhook_url="")
+    status = await stripe.get_checkout_status(session_id)
+
+    # Idempotent update
+    if txn["payment_status"] != "paid" and status.payment_status == "paid":
+        await db.payment_transactions.update_one(
+            {"session_id": session_id},
+            {"$set": {"payment_status": "paid", "status": status.status, "updated_at": now_iso()}},
+        )
+        await db.orders.update_one(
+            {"id": txn["order_id"]},
+            {"$set": {"payment_status": "paid", "status": "accepted",
+                      "status_history": [{"status": "accepted", "at": now_iso()}]}},
+        )
+    elif status.status == "expired":
+        await db.payment_transactions.update_one(
+            {"session_id": session_id},
+            {"$set": {"payment_status": "expired", "status": "expired"}},
+        )
+
+    return {
+        "session_id": session_id,
+        "status": status.status,
+        "payment_status": status.payment_status,
+        "amount_total": status.amount_total,
+        "currency": status.currency,
+        "order_id": txn["order_id"],
+    }
+
+
+@api.post("/webhook/stripe")
+async def stripe_webhook(request: Request):
+    body = await request.body()
+    api_key = os.environ["STRIPE_API_KEY"]
+    stripe = StripeCheckout(api_key=api_key, webhook_url="")
+    try:
+        event = await stripe.handle_webhook(body, request.headers.get("Stripe-Signature"))
+        if event.payment_status == "paid":
+            txn = await db.payment_transactions.find_one({"session_id": event.session_id})
+            if txn and txn.get("payment_status") != "paid":
+                await db.payment_transactions.update_one(
+                    {"session_id": event.session_id},
+                    {"$set": {"payment_status": "paid", "status": "complete"}},
+                )
+                await db.orders.update_one(
+                    {"id": txn["order_id"]},
+                    {"$set": {"payment_status": "paid", "status": "accepted"}},
+                )
+    except Exception as e:
+        logging.exception(e)
+    return {"received": True}
+
+
+# ========== NOTIFICATIONS ==========
+@api.get("/notifications")
+async def list_notifications(user: dict = Depends(get_current_user)):
+    items = await db.notifications.find({"user_id": user["id"]}, {"_id": 0}).sort("created_at", -1).to_list(50)
+    return items
+
+
+# ========== SUPPORT BOT ==========
+@api.post("/support/chat")
+async def support_chat(payload: SupportMessage, user: dict = Depends(get_current_user)):
+    msg = payload.message.lower()
+    if "order" in msg and ("track" in msg or "where" in msg):
+        reply = "You can track your order in real-time from the Orders page. If it's been more than the ETA, our team will reach out."
+    elif "refund" in msg:
+        reply = "Refunds are processed within 5-7 business days. Please share your order ID for investigation."
+    elif "cancel" in msg:
+        reply = "Orders can be cancelled within 2 minutes of placing them, before the restaurant accepts."
+    elif "payment" in msg:
+        reply = "We accept UPI, cards, net banking, and Cash on Delivery."
+    else:
+        reply = "Thanks for reaching out! Our team typically replies within 5 minutes. You can also browse our help center for instant answers."
+    await db.support_messages.insert_one({
+        "id": new_id(), "user_id": user["id"],
+        "user_message": payload.message, "bot_reply": reply,
+        "created_at": now_iso(),
+    })
+    return {"reply": reply}
+
+
+# ========== ROOT ==========
+@api.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"app": "Zomato Clone API", "status": "ok"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
-
-# Include the router in the main app
-app.include_router(api_router)
+app.include_router(api)
 
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_origin_regex=".*",
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+logging.basicConfig(level=logging.INFO,
+                    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+
+@app.on_event("startup")
+async def startup():
+    await db.users.create_index("email", unique=True)
+    await db.restaurants.create_index("city")
+    await db.restaurants.create_index("cuisines")
+    await db.food_items.create_index("restaurant_id")
+    await db.orders.create_index("user_id")
+    await db.orders.create_index("restaurant_id")
+    await db.carts.create_index("user_id", unique=True)
+    await run_all_seeds(db)
+    logger.info("Startup complete: indexes + seed data")
+
+
 @app.on_event("shutdown")
-async def shutdown_db_client():
+async def shutdown():
     client.close()
